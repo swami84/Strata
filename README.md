@@ -101,6 +101,23 @@ SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB.
 
 </details>
 
+<details>
+<summary><b>Amazon Ergo (1.1T) · experimental</b></summary>
+
+Runs from the command line with `strata-ergo` on NVIDIA graphics cards. It is not in the desktop or terminal app yet.
+
+| Your computer | What `strata-ergo` does |
+| --- | --- |
+| One 12 GiB graphics card | Streams the model through the card. Slow: seconds per word. |
+| One 24 GiB graphics card, 64 GiB RAM or more | Keeps part of the model on the card and runs the rest on the processor. |
+| Two 24 GiB graphics cards, 128 GiB RAM | Keeps the always-used weights on the cards. Fastest setup so far. |
+
+The weights are the original [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) files, about 626 GB, so you need a fast SSD with that much free space. Speeds so far were measured with a synthetic test model, not with the real weights.
+
+[Setup, options and measurements](docs/ERGO_12GB_VRAM.md)
+
+</details>
+
 <a id="the-other-sizes"></a>
 
 Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
