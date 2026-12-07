@@ -101,11 +101,13 @@ private:
             std::string e;
             const bool ok = j.fn(e);
             {
+                // Notify while the lock is held: a waiter may destroy the batch (often a stack object) as soon
+                // as it sees pending == 0, so the batch must not be touched after the lock is released.
                 std::lock_guard<std::mutex> lk(j.batch->mu);
                 if (!ok && j.batch->err.empty()) j.batch->err = e;
                 --j.batch->pending;
+                j.batch->cv.notify_all();
             }
-            j.batch->cv.notify_all();
         }
     }
     std::mutex mu_;
