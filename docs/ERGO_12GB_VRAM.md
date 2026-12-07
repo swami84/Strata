@@ -126,6 +126,7 @@ The real 626 GB checkpoint was **not** run.
 | 2 GPUs, same, expert rows spread over all threads (about 200 VRAM expert slots) | 0.34 s (2.9 tokens/s) |
 | 2 GPUs, `--cpu-experts --trunk-dtype int8` (about 780 VRAM expert slots) | 0.125 s (8.0 tokens/s) |
 | 2 GPUs, same, routed experts of a layer run on both GPUs at once | 0.106 s (9.5 tokens/s) |
+| 2 GPUs, same, GPU experts of a layer launched as fused kernels (`--no-fuse-experts` turns it off) | 0.102 s (9.8 tokens/s) |
 | 2 GPUs, same, RAM tier of 9.6 GiB so that most experts come from disk | 2.0 s |
 
 The host RAM of this machine reads at most 47 GB/s, and a token needs about 18 GB of routed experts, so
@@ -145,6 +146,56 @@ experts) for 12 and 330 tokens, with the same cosine against the NumPy reference
 Limits: with the real model only about 2,000 of the 16,128 experts fit in 70 GiB of RAM. How often a token
 needs an expert from disk depends on the real routing, which was not measured. One NVMe drive delivered about
 7 GB/s here, so a token whose experts all come from disk takes about 2.5 s.
+
+### Measured on the real checkpoint (2026-12-07)
+
+Same machine, with the real 626 GB `Amazon-FMR/Ergo` checkpoint (all shard checksums verified) and three more
+NVMe drives holding copies of the shards. Flags for every row: `--devices 0,1 --vram-budget-mib 0
+--ram-budget-mib 90000 --cpu-experts --trunk-dtype int8 --ctx 4096`.
+
+| Setup | Speed |
+| --- | --- |
+| Routed experts as stored (MXFP4), one drive | 1.0 tokens/s |
+| Same, three copies on other drives (`--mirror <dir>` per copy) | 1.5 to 1.64 tokens/s |
+| Routed experts rewritten to 2 bits (`--q2-experts <dir>` per copy, see below) | 3.74 to 3.85 tokens/s |
+
+The first real run produced garbled text: RoPE paired dimension i with i + 64 where the model pairs 2i with
+2i + 1. The synthetic checkpoint could not show this. With the pairing fixed the output is coherent.
+
+The real routing is broad: 13,182 of the 16,128 routed experts were used within 362 tokens, and the 3,419
+experts that fit in VRAM and RAM cover about 69% of the uses. About 30% of the expert uses of a token come
+from disk (5 GiB per token), so the MXFP4 rows are bound by the drives. The three extra drives of this
+machine share one PCIe x4 chipset uplink, which is why four drives give 12.8 GB/s and not four times 7 GB/s.
+
+Flags added for this work:
+
+- `--mirror <dir>`: a copy of the model's shards on another drive. Expert reads are split into 1 MiB pieces
+  and each piece goes to the copy with the fewest reads in flight.
+- `--expert-profile <file>`: counts how often each expert is used, across runs. At start the most used experts
+  are loaded into VRAM and RAM; the counts also guide what is evicted (`--ram-evict-window <N>`). This gave a
+  faster first token and a few percent in steady state.
+- `--route-trace <file>` and `--route-predict <file>`: record the experts each layer picked, and the guesses an
+  early run of the next layer's router would have made (for cache and read-ahead studies).
+- `--cpu-experts-only`: no expert runs on a GPU. Logits are then reproducible; with experts split over GPU and
+  CPU, rounding differences change the routing and the logits depend on what the caches hold.
+- `--emu-experts <layers:bits,...>`: rewrites experts to 3-bit or 2-bit values inside the MXFP4 container after
+  they are read, to measure the loss of quality without a new format. It is slow and only for measuring.
+
+**2-bit routed experts (Q2).** `strata-ergo-q2 --model <dir> --out <dir> [--out <dir>]...` writes one file per
+MoE layer with every routed expert at 2 bits per weight plus one byte per block of 32 weights (2.25 bits per
+weight, 18.0 MiB per expert against 34.0 MiB). It converts the 63 layers in 4 minutes here. `strata-ergo
+--q2-experts <dir>` (repeat for copies on other drives) then reads the routed experts from those files; the
+trunk and the shared experts still come from the model directory. The same VRAM and RAM hold 1.9 times as
+many experts (1,466 and 4,991 against 776 and 2,643), and a token needs about 64 disk reads against 132.
+
+The 2-bit weights are rounded from the 4-bit weights without calibration: each block keeps its scale and takes
+the best of eight {small, large} magnitude pairs. Quality was checked on one coding task only. Without
+reasoning the generated function passed 16 of 16 tests, as it does with the 4-bit experts. With reasoning the
+answer was complete but one line break was missing, so the code did not run as generated. Treat the 2-bit
+files as an experiment until they are measured on more tasks.
+
+A long run also exposed a race in the I/O thread pool (a worker signalled a job group after releasing its
+lock, when the waiting thread could already have destroyed it). It is fixed.
 
 ## Limits and unverified scope
 

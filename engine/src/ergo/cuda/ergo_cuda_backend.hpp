@@ -38,7 +38,14 @@ struct ErgoCudaTelemetry {
     double      init_ms               = 0.0;
     double      last_io_wait_ms       = 0.0;  // time the last step waited for expert reads (GPU experts)
     double      last_cpu_wait_ms      = 0.0;  // time the last step waited for CPU experts (incl. their reads)
+    double      last_trunk_ms         = 0.0;  // last step: attention, router and shared expert of the MoE layers
+    double      last_expert_ms        = 0.0;  // last step: routed experts (all devices and the CPU)
     bool        cpu_experts           = false;
+    uint64_t    profile_tokens        = 0;    // tokens covered by the expert profile that was loaded
+    int         preload_vram          = 0;    // experts loaded into VRAM from the profile before the first token
+    int         preload_ram           = 0;    // same, host RAM tier
+    double      preload_ms            = 0.0;
+    uint64_t    emu_experts           = 0;    // experts rewritten by the low-bit emulation
     std::string layout;                       // per-device summary, one line each
 };
 
@@ -53,6 +60,8 @@ public:
     bool init(ErgoWeightStore* store, const ErgoRuntimeOpts& opts, std::string& err);
     bool forward_token(int token_id, int pos, std::vector<float>& logits, std::string& err);
     void reset_kv();
+    // Writes the expert use counts (earlier profile plus this run) to opts.expert_profile; no-op without one.
+    bool save_expert_profile(std::string& err);
 
     const ErgoVramPlan& plan() const noexcept;
     ErgoCudaTelemetry telemetry() const noexcept;

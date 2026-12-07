@@ -129,7 +129,25 @@ struct ErgoRuntimeOpts {
     int      cpu_experts     = 0;      // 1 = compute experts that are not in VRAM on the CPU from host RAM
     int      trunk_dtype     = 0;      // 0 = BF16 as stored, 1 = int8 per row, 2 = MXFP4, for resident trunks and LM head (lossy)
     int      split_experts   = 1;      // with cpu_experts and several GPUs: run a layer's experts on all GPUs at once
+    int      fuse_experts    = 1;      // launch the GPU experts of a layer as a few fused kernels
     int      cpu_threads     = 0;      // threads for CPU experts (0 = all hardware threads)
+    // Expert placement by use count. The profile file holds how often each expert was used in earlier runs:
+    // it is read at start (the most used experts are loaded into VRAM, the next ones into host RAM, and the
+    // counts bias later cache decisions) and written back, with this run added, at the end.
+    std::string expert_profile;
+    int      preload         = 1;      // with a profile: fill the VRAM and RAM tiers before the first token
+    int      ram_evict_window = 0;     // RAM tier: evict the least used of the N least recently used (0 = plain LRU)
+    std::string route_trace;           // write every routing decision to this file (for offline analysis)
+    // Measuring tool: emulate routed experts stored with fewer bits (see ergo_emu_quant.hpp). The spec is a
+    // list of layer ranges with 2 or 3 bits, e.g. "1-8:3,9-63:2". With emu_keep_hot = N and an expert
+    // profile, the N most used experts of the profile stay at 4 bits.
+    std::string emu_experts;
+    // Measuring tool: at every MoE layer, guess the experts of the next two layers from this layer's state
+    // (by applying their routers early) and write the guesses to this file.
+    std::string route_predict;
+    int      emu_keep_hot    = 0;
+    std::vector<std::string> mirrors;  // copies of the model directory on other drives, read in parallel
+    std::vector<std::string> q2_dirs;  // Q2 (2-bit) routed experts written by strata-ergo-q2; further entries are copies on other drives
     int      upload_per_layer = 0;     // with cpu_experts: experts per layer sent to the GPU for one use
     int      layers_per_device = 0;    // cap on layers per device in the resident layout (0 = fill by VRAM)
 };

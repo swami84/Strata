@@ -51,9 +51,24 @@ void print_usage(const char* prog) {
         "  --trunk-dtype <bf16|int8|mxfp4>  Resident trunk + LM head precision; int8 halves and mxfp4 (4-bit)\n"
         "                          quarters their VRAM (both lossy, default: bf16)\n"
         "  --no-split-experts      With --cpu-experts and several GPUs: keep a layer's experts on its own GPU\n"
+        "  --no-fuse-experts       Launch every GPU expert as its own kernels (default: fused per layer)\n"
         "  --cpu-threads <N>       Threads for --cpu-experts (default: all hardware threads)\n"
         "  --upload-per-layer <N>  With --cpu-experts: also upload N experts per layer to the GPU (default: 0)\n"
         "  --io-threads <N>        Parallel shard read threads (default: 16)\n"
+        "  --expert-profile <file> Expert use counts kept between runs: the most used experts are loaded into\n"
+        "                          VRAM, the next into host RAM, before the first token (file is updated at exit)\n"
+        "  --no-preload            With --expert-profile: do not fill the caches before the first token\n"
+        "  --ram-evict-window <N>  RAM tier: evict the least used of the N least recently used (default: 0 = LRU)\n"
+        "  --mirror <dir>          Copy of the model directory on another drive, read in parallel (repeatable)\n"
+        "  --q2-experts <dir>      Read the routed experts from 2-bit Q2 files made by strata-ergo-q2 (repeatable:\n"
+        "                          further directories are copies on other drives, read in parallel)\n"
+        "  --route-trace <file>    Write every routing decision to a file\n"
+        "  --emu-experts <spec>    Measuring tool: emulate routed experts stored with 2 or 3 bits, per layer\n"
+        "                          range, e.g. 1-8:3,9-63:2 (speed is not representative)\n"
+        "  --emu-keep-hot <N>      With --emu-experts and a profile: the N most used experts stay at 4 bits\n"
+        "  --dump-step-logits <f>  Append the FP32 logits of every step to a file\n"
+        "  --route-predict <file>  Measuring tool: write early guesses of the next layers' experts (with --cpu-experts)\n"
+        "  --stop-tokens <id,...>  Stop generating when one of these token ids is produced\n"
         "  --no-direct-io          Read experts through the page cache instead of O_DIRECT\n"
         "  --no-host-trunk-cache   Re-read streamed trunks from disk on every token\n"
         "  (--vram-budget-mib 0 uses all free VRAM minus 512 MiB on each device)\n"
@@ -142,6 +157,8 @@ int main(int argc, char** argv) {
     std::string model_dir;
     std::string tokens_str = "2";
     std::string dump_logits_path;
+    std::string step_logits_path;
+    std::vector<int> stop_tokens;
     int max_tokens = 1;
     ErgoRuntimeOpts opts{};
 
@@ -170,8 +187,21 @@ int main(int argc, char** argv) {
         else if (a == "--device") opts.device_id = std::atoi(need("--device"));
         else if (a == "--devices") opts.devices = parse_tokens(need("--devices"));
         else if (a == "--io-threads") opts.io_threads = std::atoi(need("--io-threads"));
+        else if (a == "--expert-profile") opts.expert_profile = need("--expert-profile");
+        else if (a == "--no-preload") opts.preload = 0;
+        else if (a == "--ram-evict-window") opts.ram_evict_window = std::atoi(need("--ram-evict-window"));
+        else if (a == "--mirror") opts.mirrors.push_back(need("--mirror"));
+        else if (a == "--q2-experts") opts.q2_dirs.push_back(need("--q2-experts"));
+        else if (a == "--route-trace") opts.route_trace = need("--route-trace");
+        else if (a == "--emu-experts") opts.emu_experts = need("--emu-experts");
+        else if (a == "--route-predict") opts.route_predict = need("--route-predict");
+        else if (a == "--stop-tokens") stop_tokens = parse_tokens(need("--stop-tokens"));
+        else if (a == "--emu-keep-hot") opts.emu_keep_hot = std::atoi(need("--emu-keep-hot"));
+        else if (a == "--dump-step-logits") step_logits_path = need("--dump-step-logits");
         else if (a == "--layers-per-device") opts.layers_per_device = std::atoi(need("--layers-per-device"));
         else if (a == "--cpu-experts") opts.cpu_experts = 1;
+        else if (a == "--cpu-experts-only") opts.cpu_experts = 2;  // debugging: no routed expert runs on a GPU
+        else if (a == "--no-fuse-experts") opts.fuse_experts = 0;
         else if (a == "--no-split-experts") opts.split_experts = 0;
         else if (a == "--trunk-dtype") {
             const std::string v = need("--trunk-dtype");
@@ -251,6 +281,8 @@ int main(int argc, char** argv) {
     ErgoWeightStore store;
     std::string err;
     store.set_direct_io(opts.direct_io && !opts.use_cpu);
+    for (const std::string& m : opts.mirrors) store.add_mirror(m);
+    for (const std::string& q : opts.q2_dirs) store.add_q2_dir(q);
     if (!store.open(model_dir, p.ram_expert_cache_slots, err)) {
         std::fprintf(stderr, "Failed to open model: %s\n", err.c_str());
         return 1;
@@ -263,10 +295,16 @@ int main(int argc, char** argv) {
     int pos = 0;
 
     std::vector<double> step_ms;
+    std::FILE* step_fp = nullptr;
+    if (!step_logits_path.empty()) {
+        step_fp = std::fopen(step_logits_path.c_str(), "wb");
+        if (!step_fp) { std::fprintf(stderr, "Cannot write %s\n", step_logits_path.c_str()); return 1; }
+    }
     auto timed_forward = [&](auto& engine, int tok) -> bool {
         const auto ta = std::chrono::steady_clock::now();
         const bool ok = engine.forward_token(tok, pos++, logits, err);
         step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count());
+        if (ok && step_fp) std::fwrite(logits.data(), sizeof(float), logits.size(), step_fp);
         return ok;
     };
     auto run_greedy = [&](auto& engine) -> bool {
@@ -276,6 +314,7 @@ int main(int argc, char** argv) {
         for (int g = 0; g < max_tokens; ++g) {
             int best = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
             std::printf("gen[%d]: token_id=%d logit=%.6f\n", g, best, logits[best]);
+            if (std::find(stop_tokens.begin(), stop_tokens.end(), best) != stop_tokens.end()) break;
             if (g + 1 < max_tokens) {
                 if (!timed_forward(engine, best)) return false;
             }
@@ -316,6 +355,10 @@ int main(int argc, char** argv) {
                         t.n_devices, t.n_devices == 1 ? "" : "s", t.resident_layers, cfg.num_hidden_layers,
                         t.lm_head_resident ? "resident" : "streamed", store.direct_io_active() ? "on" : "off",
                         t.layout.c_str(), t.ram_expert_slots, t.ram_pinned ? "pinned" : "pageable", t.init_ms / 1000.0);
+            if (!opts.expert_profile.empty()) {
+                std::printf("  Expert profile: %llu tokens of history; preloaded %d experts into VRAM and %d into RAM in %.1f s\n",
+                            static_cast<unsigned long long>(t.profile_tokens), t.preload_vram, t.preload_ram, t.preload_ms / 1000.0);
+            }
             std::fflush(stdout);
         }
         if (!run_greedy(cuda_eng)) {
@@ -324,6 +367,8 @@ int main(int argc, char** argv) {
         }
         print_steps();
         const auto tel = cuda_eng.telemetry();
+        std::printf("Last step: trunk %.1f ms, routed experts %.1f ms (of which waiting for CPU experts %.1f ms), total %.1f ms\n",
+                    tel.last_trunk_ms, tel.last_expert_ms, tel.last_cpu_wait_ms, tel.last_step_ms);
         std::printf("Expert tiers: vram_hits=%llu ram_hits=%llu disk_reads=%llu uploaded=%.1f GiB last_step_io_wait=%.1f ms last_step_cpu_experts=%.1f ms part_reads direct=%llu buffered=%llu\n",
                     static_cast<unsigned long long>(tel.vram_cache_hits),
                     static_cast<unsigned long long>(tel.ram_cache_hits),
@@ -331,6 +376,16 @@ int main(int argc, char** argv) {
                     static_cast<double>(tel.expert_h2d_bytes) / (1024.0 * 1024.0 * 1024.0), tel.last_io_wait_ms, tel.last_cpu_wait_ms,
                     static_cast<unsigned long long>(store.expert_direct_reads()),
                     static_cast<unsigned long long>(store.expert_buffered_reads()));
+        if (store.read_sources() > 1) {
+            std::printf("Expert reads per copy:");
+            for (int j = 0; j < store.read_sources(); ++j) std::printf(" %llu", static_cast<unsigned long long>(store.source_reads(j)));
+            std::printf("\n");
+        }
+        if (!cuda_eng.save_expert_profile(err)) std::fprintf(stderr, "Warning: %s\n", err.c_str());
+        if (!opts.emu_experts.empty()) {
+            std::printf("Low-bit emulation (%s): %llu experts rewritten\n", opts.emu_experts.c_str(),
+                        static_cast<unsigned long long>(tel.emu_experts));
+        }
         std::printf("CUDA telemetry: device=%s allocated=%.1f MiB measured=%.1f MiB cache_hits=%llu cache_misses=%llu step=%.2f ms\n",
                     tel.device_name.c_str(),
                     static_cast<double>(tel.vram_allocated_bytes) / (1024.0 * 1024.0),
@@ -352,6 +407,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (step_fp) std::fclose(step_fp);
     if (!dump_logits_path.empty()) {
         std::ofstream out(dump_logits_path, std::ios::binary);
         if (!out) {

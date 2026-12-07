@@ -531,3 +531,124 @@ __global__ void k_mxfp4_gemv_f32(const uint8_t* __restrict__ packed,
 }
 
 }  // namespace strata::ergo::cuda
+
+// ---- Fused launches for the routed experts of one layer (fewer, larger kernels at batch size 1) ----
+namespace strata::ergo::cuda {
+
+constexpr int kMultiMax = 8;
+struct MultiExpertArgs {
+    const uint8_t* packed[kMultiMax];
+    const uint8_t* scales[kMultiMax];
+    const float*   norm[kMultiMax];
+    float          weight[kMultiMax];
+};
+
+// n MXFP4 GEMVs in one launch: y[e*rows + r] = W_e[r, :] * x[e*x_stride + :].
+// Grid: n * blocks_per, blocks_per = (rows + 3) / 4, Block: 128. Per row the same arithmetic as k_mxfp4_gemv_f32.
+__global__ void k_mxfp4_gemv_multi_f32(MultiExpertArgs a, const float* __restrict__ x_base, int x_stride,
+                                       float* __restrict__ y_base, int rows, int cols, int blocks_per) {
+    const int e = blockIdx.x / blocks_per;
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (blockIdx.x - e * blocks_per) * 4 + warp_in_blk;
+    if (row >= rows) return;
+    const float* x = x_base + static_cast<size_t>(e) * x_stride;
+    const int n_blocks = cols >> 5;
+    const uint8_t* p_row = a.packed[e] + static_cast<size_t>(row) * (cols >> 1);
+    const uint8_t* s_row = a.scales[e] + static_cast<size_t>(row) * n_blocks;
+    float sum = 0.0f;
+    for (int b = lane; b < n_blocks; b += 32) {
+        const float sc = 0.5f * d_ue8m0(s_row[b]);
+        const uint64_t* pw = reinterpret_cast<const uint64_t*>(p_row + (b << 4));
+        const float4* xb = reinterpret_cast<const float4*>(x + (b << 5));
+        float bsum = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint64_t w = pw[h];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint32_t n = static_cast<uint32_t>(w >> (16 * q)) & 0xFFFFu;
+                const float4 xv = xb[h * 4 + q];
+                bsum += d_e2m1_x2(n & 15u) * xv.x + d_e2m1_x2((n >> 4) & 15u) * xv.y;
+                bsum += d_e2m1_x2((n >> 8) & 15u) * xv.z + d_e2m1_x2(n >> 12) * xv.w;
+            }
+        }
+        sum += sc * bsum;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y_base[static_cast<size_t>(e) * rows + row] = sum;
+}
+
+// Q2 block (ergo_q2.hpp): 32 sign bits, 32 magnitude bits and a pair {small, large} from the layer's table.
+// sum(w * x) = small * sum(+-x) + (large - small) * sum(+-x where the magnitude bit is set).
+__device__ __forceinline__ float d_q2_block(uint64_t w, float2 pair, const float4* __restrict__ xb) {
+    const uint32_t sg = static_cast<uint32_t>(w);
+    const uint32_t mg = static_cast<uint32_t>(w >> 32);
+    float all = 0.0f, big = 0.0f;
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const float4 xv = xb[q];
+        const uint32_t s4 = sg >> (4 * q);
+        const uint32_t m4 = mg >> (4 * q);
+        const float x0 = __uint_as_float(__float_as_uint(xv.x) ^ ((s4 & 1u) << 31));
+        const float x1 = __uint_as_float(__float_as_uint(xv.y) ^ ((s4 & 2u) << 30));
+        const float x2 = __uint_as_float(__float_as_uint(xv.z) ^ ((s4 & 4u) << 29));
+        const float x3 = __uint_as_float(__float_as_uint(xv.w) ^ ((s4 & 8u) << 28));
+        all += (x0 + x1) + (x2 + x3);
+        big += ((m4 & 1u) ? x0 : 0.0f) + ((m4 & 2u) ? x1 : 0.0f) + ((m4 & 4u) ? x2 : 0.0f) + ((m4 & 8u) ? x3 : 0.0f);
+    }
+    return pair.x * all + (pair.y - pair.x) * big;
+}
+
+// n Q2 GEMVs in one launch, the Q2 counterpart of k_mxfp4_gemv_multi_f32 (a.packed = bits, a.scales = meta).
+// `table` is the layer's [256] float2. Grid: n * blocks_per, blocks_per = (rows + 3) / 4, Block: 128.
+__global__ void k_q2_gemv_multi_f32(MultiExpertArgs a, const float2* __restrict__ table,
+                                    const float* __restrict__ x_base, int x_stride,
+                                    float* __restrict__ y_base, int rows, int cols, int blocks_per) {
+    const int e = blockIdx.x / blocks_per;
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (blockIdx.x - e * blocks_per) * 4 + warp_in_blk;
+    if (row >= rows) return;
+    const float* x = x_base + static_cast<size_t>(e) * x_stride;
+    const int n_blocks = cols >> 5;
+    const uint64_t* p_row = reinterpret_cast<const uint64_t*>(a.packed[e]) + static_cast<size_t>(row) * n_blocks;
+    const uint8_t* m_row = a.scales[e] + static_cast<size_t>(row) * n_blocks;
+    float sum = 0.0f;
+    for (int b = lane; b < n_blocks; b += 32) {
+        sum += d_q2_block(p_row[b], table[m_row[b]], reinterpret_cast<const float4*>(x + (b << 5)));
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y_base[static_cast<size_t>(e) * rows + row] = sum;
+}
+
+// Output norm + weighted accumulate of n experts, one after the other (same order and arithmetic as n
+// launches of k_expert_norm_accum_f32). Grid: 1, Block: 256.
+__global__ void k_expert_norm_accum_multi_f32(MultiExpertArgs a, const float* __restrict__ src_base,
+                                              float* __restrict__ acc, int n, float eps, int use_norm, int count) {
+    __shared__ float s_inv;
+    for (int e = 0; e < count; ++e) {
+        const float* src = src_base + static_cast<size_t>(e) * n;
+        float inv = 1.0f;
+        if (use_norm) {
+            float ss = 0.0f;
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const float v = src[i];
+                ss += v * v;
+            }
+            ss = block_reduce_sum(ss);
+            if (threadIdx.x == 0) s_inv = rsqrtf(ss / static_cast<float>(n) + eps);
+            __syncthreads();
+            inv = s_inv;
+        }
+        const float* ns = a.norm[e];
+        const float w = a.weight[e];
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const float val = use_norm ? (src[i] * inv * ns[i]) : src[i];
+            acc[i] += w * val;
+        }
+        __syncthreads();
+    }
+}
+
+}  // namespace strata::ergo::cuda

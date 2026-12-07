@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "ergo_mxfp4.hpp"
+#include "ergo_q2.hpp"
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <immintrin.h>
@@ -82,6 +83,48 @@ void gemv_avx512(const uint8_t* packed, const uint8_t* scales, const float* x, f
     }
 }
 
+// Q2: per 16 columns one mask blend picks the block's small or large magnitude, one masked XOR sets the
+// sign, one FMA accumulates. Two blocks per step on four accumulators keep the FMA chains short.
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
+void q2_gemv_avx512(const uint8_t* bits, const uint8_t* meta, const float* table, const float* x, float* y,
+                    int rows, int cols) noexcept {
+    const int n_blocks = cols >> 5;
+    const __m512i sgn = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+    auto weights = [&](const float* pair, uint32_t sign16, uint32_t mag16) noexcept {
+        const __m512i w = _mm512_castps_si512(_mm512_mask_blend_ps(static_cast<__mmask16>(mag16), _mm512_set1_ps(pair[0]), _mm512_set1_ps(pair[1])));
+        return _mm512_castsi512_ps(_mm512_mask_xor_epi32(w, static_cast<__mmask16>(sign16), w, sgn));
+    };
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* p = bits + static_cast<size_t>(r) * static_cast<size_t>(n_blocks) * 8;
+        const uint8_t* m = meta + static_cast<size_t>(r) * static_cast<size_t>(n_blocks);
+        __m512 acc0 = _mm512_setzero_ps();
+        __m512 acc1 = _mm512_setzero_ps();
+        __m512 acc2 = _mm512_setzero_ps();
+        __m512 acc3 = _mm512_setzero_ps();
+        int b = 0;
+        for (; b + 1 < n_blocks; b += 2) {
+            uint32_t w[4];
+            std::memcpy(w, p + (static_cast<size_t>(b) << 3), 16);
+            const float* pa = table + 2 * static_cast<size_t>(m[b]);
+            const float* pb = table + 2 * static_cast<size_t>(m[b + 1]);
+            const float* xb = x + (static_cast<size_t>(b) << 5);
+            acc0 = _mm512_fmadd_ps(weights(pa, w[0], w[1]), _mm512_loadu_ps(xb), acc0);
+            acc1 = _mm512_fmadd_ps(weights(pa, w[0] >> 16, w[1] >> 16), _mm512_loadu_ps(xb + 16), acc1);
+            acc2 = _mm512_fmadd_ps(weights(pb, w[2], w[3]), _mm512_loadu_ps(xb + 32), acc2);
+            acc3 = _mm512_fmadd_ps(weights(pb, w[2] >> 16, w[3] >> 16), _mm512_loadu_ps(xb + 48), acc3);
+        }
+        for (; b < n_blocks; ++b) {
+            uint32_t w[2];
+            std::memcpy(w, p + (static_cast<size_t>(b) << 3), 8);
+            const float* pa = table + 2 * static_cast<size_t>(m[b]);
+            const float* xb = x + (static_cast<size_t>(b) << 5);
+            acc0 = _mm512_fmadd_ps(weights(pa, w[0], w[1]), _mm512_loadu_ps(xb), acc0);
+            acc1 = _mm512_fmadd_ps(weights(pa, w[0] >> 16, w[1] >> 16), _mm512_loadu_ps(xb + 16), acc1);
+        }
+        y[r] = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3)));
+    }
+}
+
 bool cpu_has_avx512() noexcept {
     static const bool ok = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                            __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq");
@@ -107,6 +150,20 @@ void ergo_cpu_mxfp4_gemv(const uint8_t* packed, const uint8_t* scales, const flo
     }
 #endif
     gemv_scalar(packed, scales, x, y, rows, cols);
+}
+
+void ergo_cpu_q2_gemv(const uint8_t* bits, const uint8_t* meta, const float* table, const float* x, float* y,
+                      int rows, int cols) noexcept {
+#ifdef STRATA_ERGO_X86_DISPATCH
+    if (cpu_has_avx512() && (cols % 32) == 0) {
+        q2_gemv_avx512(bits, meta, table, x, y, rows, cols);
+        return;
+    }
+#endif
+    const size_t n_blocks = static_cast<size_t>(cols / 32);
+    for (int r = 0; r < rows; ++r) {
+        y[r] = q2_dot_row_f32(bits + static_cast<size_t>(r) * n_blocks * 8, meta + static_cast<size_t>(r) * n_blocks, table, x, cols);
+    }
 }
 
 void ergo_cpu_expert_forward(const uint8_t* up_packed, const uint8_t* up_scale,

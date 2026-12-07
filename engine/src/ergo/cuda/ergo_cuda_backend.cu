@@ -15,6 +15,7 @@
 #include "ergo_cuda_backend.hpp"
 #include "ergo_cuda_kernels.cuh"
 #include "../ergo_cpu_experts.hpp"
+#include "../ergo_emu_quant.hpp"
 #include <atomic>
 #include <thread>
 
@@ -233,6 +234,9 @@ struct DevCtx {
     float* d_rlogits  = nullptr;  // [E]
     float* d_e_hid    = nullptr;  // [max(I_moe, SH, I_dense)]
     float* d_e_out    = nullptr;  // [H]
+    float* d_m_hid    = nullptr;  // [8 * I_moe] hidden vectors of a fused expert launch
+    float* d_m_out    = nullptr;  // [8 * H] outputs of a fused expert launch
+    float2* d_q2tab   = nullptr;  // [L * 256] magnitude pairs of every layer's Q2 experts (ergo_q2.hpp)
     float* d_scores   = nullptr;  // [NH * max context] attention scores
     float* d_att_part = nullptr;  // [NH * kAttnChunks * (HD + 2)] partial softmax sums, chunk sums, head max
 
@@ -258,6 +262,8 @@ struct LayerState {
     TrunkDevBuf tb{};  // resident weights (unused when streamed)
     KvLayerDev  kv{};
     std::vector<float> router_bias;
+    std::vector<float> pred_gate;      // [E, H] router matrix as F32 (only with --route-predict)
+    std::vector<float> pred_ffn_norm;  // [H] FFN input norm weights (only with --route-predict)
     const ErgoExpertLayout* lay = nullptr;
     // Host RAM copy for streamed layers (when the host trunk cache is on).
     std::unique_ptr<ErgoLayerTrunkHost> host;
@@ -306,6 +312,14 @@ struct ErgoCudaEngine::Impl {
     std::vector<float> cpu_out;         // [K * H]
     std::vector<float> cpu_hid;         // [K * I]
     std::vector<uint16_t> freq;         // [L * E] recent use count per expert (halved now and then)
+    std::vector<uint32_t> use_run;      // [L * E] uses in this run
+    std::vector<uint32_t> prof;         // [L * E] uses in earlier runs (the expert profile); empty without one
+    uint64_t prof_tokens = 0;           // tokens the profile covers
+    std::vector<uint16_t> prior;        // [L * E] the profile's use rate, on the scale of `freq`
+    std::FILE* trace_fp = nullptr;      // routing trace (--route-trace)
+    std::FILE* pred_fp = nullptr;       // early routing guesses (--route-predict)
+    std::vector<uint8_t> emu_bits;      // [L * E] emulated expert precision (0 = as stored, else 2 or 3 bits)
+    std::atomic<uint64_t> emu_count{0}; // experts requantized by the emulation so far
     uint64_t tokens_seen = 0;
 
     bool   host_cache = false;          // streamed trunks are kept in host RAM
@@ -320,6 +334,8 @@ struct ErgoCudaEngine::Impl {
     ~Impl() { release(); }
 
     void release() {
+        if (trace_fp) { std::fclose(trace_fp); trace_fp = nullptr; }
+        if (pred_fp) { std::fclose(pred_fp); pred_fp = nullptr; }
         cpu_pool.reset();
         pool.reset();
         if (h_cur)  { cudaFreeHost(h_cur);  h_cur = nullptr; }
@@ -460,7 +476,8 @@ struct ErgoCudaEngine::Impl {
         const uint64_t H = static_cast<uint64_t>(cfg.hidden_size);
         auto a = [](uint64_t n) { return align_up_u64(n * sizeof(float), 256ULL); };
         uint64_t b = 6ULL * a(H) + a(static_cast<uint64_t>(cfg.qkv_dim())) + a(static_cast<uint64_t>(cfg.q_dim())) +
-                     a(static_cast<uint64_t>(cfg.num_experts)) + a(hid_width()) + a(static_cast<uint64_t>(scores_len())) + a(static_cast<uint64_t>(att_part_len()));
+                     a(static_cast<uint64_t>(cfg.num_experts)) + a(hid_width()) +
+                     (cfg.num_moe_layers() > 0 ? a(static_cast<uint64_t>(cuda::kMultiMax) * static_cast<uint64_t>(cfg.moe_intermediate_size)) + a(static_cast<uint64_t>(cuda::kMultiMax) * H) : 0ULL) + a(static_cast<uint64_t>(scores_len())) + a(static_cast<uint64_t>(att_part_len()));
         if (is_last) b += a(H) + a(static_cast<uint64_t>(cfg.vocab_size));
         return b;
     }
@@ -521,6 +538,19 @@ struct ErgoCudaEngine::Impl {
         if (!alloc_dev(c, c.d_rlogits,  static_cast<size_t>(cfg.num_experts), "d_rlogits", err)) return false;
         if (!alloc_dev(c, c.d_e_hid,    hid_width(), "d_e_hid", err)) return false;
         if (!alloc_dev(c, c.d_e_out,    H, "d_e_out", err)) return false;
+        if (cfg.num_moe_layers() > 0) {
+            if (!alloc_dev(c, c.d_m_hid, static_cast<size_t>(cuda::kMultiMax) * static_cast<size_t>(cfg.moe_intermediate_size), "d_m_hid", err)) return false;
+            if (!alloc_dev(c, c.d_m_out, static_cast<size_t>(cuda::kMultiMax) * H, "d_m_out", err)) return false;
+        }
+        if (store && store->q2_active()) {
+            const int L = cfg.num_hidden_layers;
+            if (!alloc_dev(c, c.d_q2tab, static_cast<size_t>(L) * 256, "d_q2tab", err)) return false;
+            std::vector<float> all(static_cast<size_t>(L) * 512, 0.0f);
+            for (int il = cfg.num_dense_blocks; il < L; ++il) {
+                std::memcpy(all.data() + static_cast<size_t>(il) * 512, store->q2_table(il), 512 * sizeof(float));
+            }
+            if (!ck(cudaMemcpy(c.d_q2tab, all.data(), all.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d q2 table", err)) return false;
+        }
         if (!alloc_dev(c, c.d_scores,   scores_len(), "d_scores", err)) return false;
         if (!alloc_dev(c, c.d_att_part, att_part_len(), "d_att_part", err)) return false;
         return true;
@@ -888,6 +918,303 @@ struct ErgoCudaEngine::Impl {
         return true;
     }
 
+    // Queue the disk reads of one expert into a slot (every part in pieces, see ErgoWeightStore::read_expert_piece).
+    void submit_expert_reads(ErgoIoPool::Batch& b, int il, int eid, uint8_t* slot_ptr) {
+        const size_t fi = static_cast<size_t>(il) * static_cast<size_t>(cfg.num_experts) + static_cast<size_t>(eid);
+        const int ebits = emu_bits.empty() ? 0 : emu_bits[fi];
+        if (ebits == 0) {
+            for (int part = 0; part < 5; ++part) {
+                const int pieces = store->expert_part_pieces(il, part);
+                for (int piece = 0; piece < pieces; ++piece) {
+                    pool->submit(b, [this, il, eid, part, piece, slot_ptr](std::string& e) {
+                        return store->read_expert_piece(il, eid, part, piece, slot_ptr, e);
+                    });
+                }
+            }
+            return;
+        }
+        // Emulated precision: the read that finishes last rewrites the expert's 4-bit codes in the slot.
+        int total = 0;
+        for (int part = 0; part < 5; ++part) total += store->expert_part_pieces(il, part);
+        auto left = std::make_shared<std::atomic<int>>(total);
+        ErgoIoPool::Batch* bp = &b;
+        for (int part = 0; part < 5; ++part) {
+            const int pieces = store->expert_part_pieces(il, part);
+            for (int piece = 0; piece < pieces; ++piece) {
+                pool->submit(b, [this, il, eid, part, piece, slot_ptr, left, ebits, bp](std::string& e) {
+                    const bool ok = store->read_expert_piece(il, eid, part, piece, slot_ptr, e);
+                    if (left->fetch_sub(1) == 1) {
+                        const ErgoExpertLayout& lay = *layers[static_cast<size_t>(il)].lay;
+                        if (lay.is_mxfp4) {
+                            // The rewrite is queued in slices on the same batch, so the caller still waits for it.
+                            const size_t slice = 1u << 20;  // a multiple of the 16-byte block
+                            for (int which = 0; which < 2; ++which) {
+                                uint8_t* base = slot_ptr + (which == 0 ? lay.up_packed_off : lay.down_packed_off);
+                                const size_t n = static_cast<size_t>(lay.bytes[which == 0 ? 0 : 2]);
+                                for (size_t o = 0; o < n; o += slice) {
+                                    const size_t len = std::min(slice, n - o);
+                                    pool->submit(*bp, [base, o, len, ebits](std::string&) {
+                                        ergo_emu_requant(base + o, len, ebits, static_cast<uint64_t>(o >> 4));
+                                        return true;
+                                    });
+                                }
+                            }
+                            emu_count.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    return ok;
+                });
+            }
+        }
+    }
+
+    // Parse opts.emu_experts ("1-8:3,9-63:2") into emu_bits; the profile's most used experts are exempt.
+    bool setup_emulation(std::string& err) {
+        emu_bits.clear();
+        if (opts.emu_experts.empty()) return true;
+        if (store->q2_active()) { err = "--emu-experts rewrites 4-bit experts; it cannot be used with --q2-experts"; return false; }
+        const int L = cfg.num_hidden_layers, E = cfg.num_experts;
+        emu_bits.assign(static_cast<size_t>(L) * static_cast<size_t>(E), 0);
+        std::stringstream ss(opts.emu_experts);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            int a = 0, b2 = 0, bits = 0;
+            if (std::sscanf(item.c_str(), "%d-%d:%d", &a, &b2, &bits) != 3) {
+                if (std::sscanf(item.c_str(), "%d:%d", &a, &bits) != 2) { err = "Bad --emu-experts item: " + item; return false; }
+                b2 = a;
+            }
+            if (a < 0 || b2 >= L || a > b2 || (bits != 2 && bits != 3 && bits != 4)) { err = "Bad --emu-experts item: " + item; return false; }
+            for (int il = a; il <= b2; ++il) {
+                for (int e = 0; e < E; ++e) emu_bits[static_cast<size_t>(il) * E + e] = static_cast<uint8_t>(bits == 4 ? 0 : bits);
+            }
+        }
+        if (opts.emu_keep_hot > 0) {
+            if (prof.empty()) { err = "--emu-keep-hot needs an expert profile with history"; return false; }
+            std::vector<uint32_t> order(prof.size());
+            std::iota(order.begin(), order.end(), 0u);
+            std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return prof[x] > prof[y]; });
+            for (int i = 0; i < opts.emu_keep_hot && i < static_cast<int>(order.size()); ++i) emu_bits[order[static_cast<size_t>(i)]] = 0;
+        }
+        return true;
+    }
+
+    // Measuring tool for read-ahead: guess the routed experts of layers il+1 and il+2 from the FFN input of
+    // layer il (h_cur), by running their routers on it now. Kind 0 uses h_cur as it is, kinds 1 and 2 first
+    // swap layer il's norm weights for the target layer's. Record: il, target, kind, 32 expert ids, best first.
+    void write_predictions(int il) {
+        const int H = cfg.hidden_size, E = cfg.num_experts, L = cfg.num_hidden_layers;
+        const LayerState& src = layers[static_cast<size_t>(il)];
+        if (src.pred_ffn_norm.empty()) return;
+        std::vector<float> v(static_cast<size_t>(H)), sc(static_cast<size_t>(E));
+        std::vector<int> order(static_cast<size_t>(E));
+        for (int kind = 0; kind < 3; ++kind) {
+            const int t = il + (kind == 2 ? 2 : 1);
+            if (t >= L) continue;
+            const LayerState& dst = layers[static_cast<size_t>(t)];
+            if (dst.pred_gate.empty() || dst.router_bias.empty()) continue;
+            if (kind == 0) {
+                std::memcpy(v.data(), h_cur, static_cast<size_t>(H) * sizeof(float));
+            } else {
+                double ss = 0.0;
+                for (int i = 0; i < H; ++i) {
+                    const float w = src.pred_ffn_norm[static_cast<size_t>(i)];
+                    v[i] = std::fabs(w) > 1e-20f ? h_cur[i] / w : 0.0f;
+                    ss += static_cast<double>(v[i]) * v[i];
+                }
+                const float inv = static_cast<float>(1.0 / std::sqrt(ss / H + 1e-30));
+                for (int i = 0; i < H; ++i) v[i] = v[i] * inv * dst.pred_ffn_norm[static_cast<size_t>(i)];
+            }
+            for (int e = 0; e < E; ++e) {
+                const float* g = dst.pred_gate.data() + static_cast<size_t>(e) * H;
+                float acc = 0.0f;
+                for (int i = 0; i < H; ++i) acc += g[i] * v[i];
+                sc[e] = 1.0f / (1.0f + std::exp(-acc)) + dst.router_bias[static_cast<size_t>(e)];
+            }
+            std::iota(order.begin(), order.end(), 0);
+            const int top = std::min(32, E);
+            std::partial_sort(order.begin(), order.begin() + top, order.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+            uint16_t rec[3 + 32] = {};
+            rec[0] = static_cast<uint16_t>(il); rec[1] = static_cast<uint16_t>(t); rec[2] = static_cast<uint16_t>(kind);
+            for (int k = 0; k < top; ++k) rec[3 + k] = static_cast<uint16_t>(order[static_cast<size_t>(k)]);
+            std::fwrite(rec, sizeof(uint16_t), 35, pred_fp);
+        }
+    }
+
+    // Cache score of an expert: its recent use count in this run plus the profile's long-run rate.
+    uint32_t score(size_t fi) const noexcept { return static_cast<uint32_t>(freq[fi]) + prior[fi]; }
+
+    // Devices that share the routed experts of every layer (empty or one entry = no sharing).
+    void fill_split_devs(std::vector<int>& out) const {
+        out.clear();
+        if (cpu_experts && opts.split_experts != 0 && h_racc) {
+            for (int d = 0; d < static_cast<int>(devs.size()); ++d) {
+                if (devs[static_cast<size_t>(d)].expert_slots > 0 && devs[static_cast<size_t>(d)].d_cur) out.push_back(d);
+            }
+        }
+    }
+
+    // Expert profile file: "ERGOPRF1", uint32 layers, uint32 experts, uint64 tokens, uint32 uses[layers * experts].
+    bool load_profile(std::string& err) {
+        const size_t n = static_cast<size_t>(cfg.num_hidden_layers) * static_cast<size_t>(cfg.num_experts);
+        use_run.assign(n, 0);
+        prior.assign(n, 0);
+        prof.clear();
+        prof_tokens = 0;
+        if (opts.expert_profile.empty()) return true;
+        std::FILE* fp = std::fopen(opts.expert_profile.c_str(), "rb");
+        if (!fp) return true;  // first run: the file is written at the end
+        char magic[8];
+        uint32_t l = 0, e = 0;
+        uint64_t t = 0;
+        std::vector<uint32_t> p(n);
+        const bool ok = std::fread(magic, 1, 8, fp) == 8 && std::memcmp(magic, "ERGOPRF1", 8) == 0 &&
+                        std::fread(&l, sizeof(l), 1, fp) == 1 && std::fread(&e, sizeof(e), 1, fp) == 1 &&
+                        std::fread(&t, sizeof(t), 1, fp) == 1 &&
+                        l == static_cast<uint32_t>(cfg.num_hidden_layers) && e == static_cast<uint32_t>(cfg.num_experts) &&
+                        std::fread(p.data(), sizeof(uint32_t), n, fp) == n;
+        std::fclose(fp);
+        if (!ok) {
+            err = "Expert profile does not match this model (or is damaged): " + opts.expert_profile;
+            return false;
+        }
+        prof = std::move(p);
+        prof_tokens = t;
+        if (prof_tokens > 0) {
+            // `freq` of an expert used r times per token moves between 64 r and 128 r (it is halved every 64 tokens).
+            for (size_t i = 0; i < n; ++i) {
+                const double v = 96.0 * static_cast<double>(prof[i]) / static_cast<double>(prof_tokens);
+                prior[i] = static_cast<uint16_t>(std::min(60000.0, std::floor(v + 0.5)));
+            }
+        }
+        return true;
+    }
+
+    bool save_profile(std::string& err) {
+        if (opts.expert_profile.empty()) return true;
+        const size_t n = use_run.size();
+        std::vector<uint32_t> p(n, 0);
+        uint64_t t = prof_tokens + tokens_seen;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t v = static_cast<uint64_t>(prof.empty() ? 0u : prof[i]) + use_run[i];
+            p[i] = static_cast<uint32_t>(std::min<uint64_t>(v, 0xFFFFFFFFull));
+        }
+        // Old use fades: once the profile covers a lot of tokens, everything is halved.
+        while (t > 400000ULL) {
+            for (auto& v : p) v >>= 1;
+            t >>= 1;
+        }
+        const std::string tmp = opts.expert_profile + ".tmp";
+        std::FILE* fp = std::fopen(tmp.c_str(), "wb");
+        if (!fp) { err = "Cannot write the expert profile: " + tmp; return false; }
+        const uint32_t l = static_cast<uint32_t>(cfg.num_hidden_layers), e = static_cast<uint32_t>(cfg.num_experts);
+        const bool ok = std::fwrite("ERGOPRF1", 1, 8, fp) == 8 && std::fwrite(&l, sizeof(l), 1, fp) == 1 &&
+                        std::fwrite(&e, sizeof(e), 1, fp) == 1 && std::fwrite(&t, sizeof(t), 1, fp) == 1 &&
+                        std::fwrite(p.data(), sizeof(uint32_t), n, fp) == n;
+        if (std::fclose(fp) != 0 || !ok || std::rename(tmp.c_str(), opts.expert_profile.c_str()) != 0) {
+            err = "Cannot write the expert profile: " + opts.expert_profile;
+            return false;
+        }
+        return true;
+    }
+
+    // With a profile: before the first token, load the most used experts into the VRAM cache of their home
+    // device and the next most used into the host RAM tier, so that a run starts with warm caches.
+    bool preload_experts(std::string& err) {
+        if (prof.empty() || prof_tokens == 0 || opts.preload == 0) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int L = cfg.num_hidden_layers, E = cfg.num_experts, K = cfg.num_experts_per_tok;
+        std::vector<uint32_t> order;
+        for (int il = 0; il < L; ++il) {
+            if (cfg.is_dense_layer(il) || !layers[static_cast<size_t>(il)].lay) continue;
+            for (int e = 0; e < E; ++e) {
+                const size_t fi = static_cast<size_t>(il) * static_cast<size_t>(E) + static_cast<size_t>(e);
+                if (prof[fi] > 0) order.push_back(static_cast<uint32_t>(fi));
+            }
+        }
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return prof[a] > prof[b]; });
+
+        std::vector<int> sd;
+        fill_split_devs(sd);
+        std::vector<std::vector<uint32_t>> to_vram(devs.size());
+        std::vector<uint32_t> to_ram;
+        std::vector<size_t> vfree(devs.size());
+        size_t vfree_all = 0;
+        for (size_t d = 0; d < devs.size(); ++d) { vfree[d] = opts.cpu_experts == 2 ? 0 : devs[d].free_slots.size(); vfree_all += vfree[d]; }
+        const size_t staging = static_cast<size_t>(std::min(96, std::max(1, ram_slots / 4)));
+        const size_t ram_keep = static_cast<size_t>(4 * K);
+        const size_t ram_room = ram_free.size() > ram_keep ? ram_free.size() - ram_keep : 0;
+        for (uint32_t fi : order) {
+            const int il = static_cast<int>(fi / static_cast<uint32_t>(E)), e = static_cast<int>(fi % static_cast<uint32_t>(E));
+            const size_t d = sd.size() > 1 ? static_cast<size_t>(sd[static_cast<size_t>(il + e) % sd.size()])
+                                           : static_cast<size_t>(layers[static_cast<size_t>(il)].dev_idx);
+            if (vfree[d] > 0) { to_vram[d].push_back(fi); --vfree[d]; --vfree_all; }
+            else if (to_ram.size() < ram_room) to_ram.push_back(fi);
+            else if (vfree_all == 0) break;
+        }
+
+        auto submit_reads = [&](ErgoIoPool::Batch& b, uint32_t fi, uint8_t* slot_ptr) {
+            const int il = static_cast<int>(fi / static_cast<uint32_t>(E)), e = static_cast<int>(fi % static_cast<uint32_t>(E));
+            const ErgoExpertLayout& lay = *layers[static_cast<size_t>(il)].lay;
+            (void)lay;
+            submit_expert_reads(b, il, e, slot_ptr);
+        };
+        auto key_of = [&](uint32_t fi) {
+            return (static_cast<uint64_t>(fi / static_cast<uint32_t>(E)) << 32) | static_cast<uint64_t>(fi % static_cast<uint32_t>(E));
+        };
+
+        // VRAM: read a group of experts into free RAM slots, upload them, give the RAM slots back.
+        bool ok = true;
+        for (size_t d = 0; ok && d < devs.size(); ++d) {
+            DevCtx& ec = devs[d];
+            const auto& list = to_vram[d];
+            if (list.empty()) continue;
+            if (!ck(cudaSetDevice(ec.dev), "cudaSetDevice", err)) return false;
+            for (size_t i0 = 0; ok && i0 < list.size(); i0 += staging) {
+                const size_t n = std::min(staging, list.size() - i0);
+                ErgoIoPool::Batch b;
+                std::vector<int> rs(n);
+                for (size_t j = 0; j < n; ++j) {
+                    rs[j] = ram_free.back();
+                    ram_free.pop_back();
+                    submit_reads(b, list[i0 + j], ram_pool + static_cast<size_t>(rs[j]) * stride);
+                }
+                b.wait();
+                if (!b.err.empty()) { err = b.err; ok = false; }
+                for (size_t j = 0; ok && j < n; ++j) {
+                    const uint32_t fi = list[i0 + j];
+                    const ErgoExpertLayout& lay = *layers[fi / static_cast<uint32_t>(E)].lay;
+                    const int vslot = ec.free_slots.back();
+                    ec.free_slots.pop_back();
+                    if (!ck(cudaMemcpyAsync(ec.expert_pool + static_cast<size_t>(vslot) * stride,
+                                            ram_pool + static_cast<size_t>(rs[j]) * stride, static_cast<size_t>(lay.total_bytes),
+                                            cudaMemcpyHostToDevice, ec.cs), "h2d preload expert", err)) { ok = false; break; }
+                    ec.lru.push_back(VramLruEntry{key_of(fi), vslot});
+                    ec.map[key_of(fi)] = std::prev(ec.lru.end());
+                    ++tel.preload_vram;
+                }
+                if (!ck(cudaStreamSynchronize(ec.cs), "sync preload", err)) ok = false;
+                for (size_t j = 0; j < n; ++j) ram_free.push_back(rs[j]);
+            }
+        }
+        // RAM: the most used first in the LRU order, so that the least used of them is evicted first.
+        if (ok) {
+            ErgoIoPool::Batch b;
+            for (uint32_t fi : to_ram) {
+                const int rslot = ram_free.back();
+                ram_free.pop_back();
+                submit_reads(b, fi, ram_pool + static_cast<size_t>(rslot) * stride);
+                ram_lru.push_back(RamLruEntry{key_of(fi), rslot, nullptr});
+                ram_map[key_of(fi)] = std::prev(ram_lru.end());
+                ++tel.preload_ram;
+            }
+            b.wait();
+            if (!b.err.empty()) { err = b.err; ok = false; }
+        }
+        cudaSetDevice(devs[0].dev);
+        tel.preload_ms = ms_since(t0);
+        return ok;
+    }
+
     // Load every layer's trunk once: resident layers go to VRAM, streamed layers to the host cache.
     bool load_weights(std::string& err) {
         const int L = cfg.num_hidden_layers;
@@ -962,6 +1289,11 @@ struct ErgoCudaEngine::Impl {
                     continue;
                 }
                 ls.router_bias = hs[i]->router_bias;
+                if (!opts.route_predict.empty()) {
+                    ls.pred_ffn_norm = hs[i]->ffn_norm;
+                    ls.pred_gate.resize(hs[i]->gate_kernel_bf16.size());
+                    for (size_t j = 0; j < ls.pred_gate.size(); ++j) ls.pred_gate[j] = bf16_to_f32(hs[i]->gate_kernel_bf16[j]);
+                }
                 std::vector<float>().swap(hs[i]->expert_out_norms);  // experts carry their own norm
                 if (ls.resident) {
                     if (!ck(cudaSetDevice(c.dev), "cudaSetDevice", err)) return false;
@@ -1051,10 +1383,13 @@ struct ErgoCudaEngine::Impl {
         // compute part of its experts at the same time. Otherwise every expert lives on the layer's device.
         const int n_dev_all = static_cast<int>(devs.size());
         std::vector<int> split_devs;
-        if (cpu_experts && opts.split_experts != 0 && h_racc) {
-            for (int d = 0; d < n_dev_all; ++d) {
-                if (devs[static_cast<size_t>(d)].expert_slots > 0 && devs[static_cast<size_t>(d)].d_cur) split_devs.push_back(d);
-            }
+        fill_split_devs(split_devs);
+        if (trace_fp) {
+            uint16_t rec[1 + 64];
+            rec[0] = static_cast<uint16_t>(il);
+            const int kk = std::min(K, 64);
+            for (int k = 0; k < kk; ++k) rec[1 + k] = static_cast<uint16_t>(idx[k]);
+            std::fwrite(rec, sizeof(uint16_t), static_cast<size_t>(1 + kk), trace_fp);
         }
         const bool split = split_devs.size() > 1;
         std::vector<int> home(static_cast<size_t>(K), ls.dev_idx);
@@ -1069,7 +1404,7 @@ struct ErgoCudaEngine::Impl {
             const uint64_t key = (static_cast<uint64_t>(il) << 32) | static_cast<uint32_t>(idx[k]);
             DevCtx& ec = devs[static_cast<size_t>(home[k])];
             auto it = ec.map.find(key);
-            if (it != ec.map.end()) {
+            if (it != ec.map.end() && opts.cpu_experts != 2) {
                 ec.lru.splice(ec.lru.begin(), ec.lru, it->second);
                 needs[k].dev_ptr = ec.expert_pool + static_cast<size_t>(it->second->slot) * stride;
                 ++tel.vram_cache_hits;
@@ -1086,6 +1421,7 @@ struct ErgoCudaEngine::Impl {
             const int eid = idx[k];
             const size_t fi = static_cast<size_t>(il) * static_cast<size_t>(cfg.num_experts) + static_cast<size_t>(eid);
             if (freq[fi] < 0xFFFF) ++freq[fi];
+            ++use_run[fi];
             if (!miss[k]) continue;
             DevCtx& ec = devs[static_cast<size_t>(home[k])];
             int& touched_d = touched[static_cast<size_t>(home[k])];
@@ -1102,18 +1438,32 @@ struct ErgoCudaEngine::Impl {
                     rslot = ram_free.back();
                     ram_free.pop_back();
                 } else {
-                    rslot = ram_lru.back().slot;
-                    ram_map.erase(ram_lru.back().key);
-                    ram_lru.pop_back();
+                    // Victim: the least recently used entry, or with --ram-evict-window the least used
+                    // (by score) of the N least recently used. An expert that is also in VRAM goes first.
+                    auto victim = std::prev(ram_lru.end());
+                    const int win = std::min(opts.ram_evict_window, ram_slots / 4);
+                    if (win > 1) {
+                        uint32_t vmin = 0xFFFFFFFFu;
+                        auto it = ram_lru.end();
+                        for (int w = 0; w < win && it != ram_lru.begin(); ++w) {
+                            --it;
+                            if (it->batch) continue;  // still being read
+                            const size_t vf = static_cast<size_t>(it->key >> 32) * static_cast<size_t>(cfg.num_experts) +
+                                              static_cast<size_t>(it->key & 0xFFFFFFFFu);
+                            uint32_t sc = score(vf);
+                            for (const DevCtx& dv : devs) {
+                                if (dv.map.find(it->key) != dv.map.end()) { sc = 0; break; }
+                            }
+                            if (sc < vmin) { vmin = sc; victim = it; }
+                        }
+                    }
+                    rslot = victim->slot;
+                    ram_map.erase(victim->key);
+                    ram_lru.erase(victim);
                 }
                 auto batch = std::make_shared<ErgoIoPool::Batch>();
                 uint8_t* slot_ptr = ram_pool + static_cast<size_t>(rslot) * stride;
-                for (int part = 0; part < 5; ++part) {
-                    if (lay.bytes[part] == 0) continue;
-                    pool->submit(*batch, [this, il, eid, part, slot_ptr](std::string& e) {
-                        return store->read_expert_part(il, eid, part, slot_ptr, e);
-                    });
-                }
+                submit_expert_reads(*batch, il, eid, slot_ptr);
                 ram_lru.push_front(RamLruEntry{key, rslot, batch});
                 ram_map[key] = ram_lru.begin();
             }
@@ -1133,7 +1483,7 @@ struct ErgoCudaEngine::Impl {
                     ec.map.erase(ec.lru.back().key);
                     ec.lru.pop_back();
                 }
-            } else if (ec.expert_slots > 0 && freq[fi] >= 2) {
+            } else if (ec.expert_slots > 0 && score(fi) >= 2u && opts.cpu_experts != 2) {
                 if (!ec.free_slots.empty()) {
                     vslot = ec.free_slots.back();
                     ec.free_slots.pop_back();
@@ -1145,9 +1495,9 @@ struct ErgoCudaEngine::Impl {
                         if (pos_in_list < touched_d) continue;
                         const size_t vf = static_cast<size_t>(it->key >> 32) * static_cast<size_t>(cfg.num_experts) +
                                           static_cast<size_t>(it->key & 0xFFFFFFFFu);
-                        if (freq[vf] < vmin) { vmin = freq[vf]; victim = it; }
+                        if (score(vf) < vmin) { vmin = score(vf); victim = it; }
                     }
-                    if (victim != ec.lru.end() && static_cast<uint32_t>(freq[fi]) > vmin + 2u) {
+                    if (victim != ec.lru.end() && score(fi) > vmin + 2u) {
                         vslot = victim->slot;
                         ec.map.erase(victim->key);
                         ec.lru.erase(victim);
@@ -1171,6 +1521,8 @@ struct ErgoCudaEngine::Impl {
         // CPU experts. The work is bound by memory bandwidth, so the rows of all CPU experts of this layer are
         // spread over every core, also when only a few experts are on the CPU. Phase 0 = up projection and
         // ReLU^2, phase 1 = down projection. Each row is computed exactly as by ergo_cpu_expert_forward.
+        const bool q2 = lay.bits == 2;
+        const float* q2_tab = q2 ? store->q2_table(il) : nullptr;
         struct CpuChunk { int k; int r0; int r1; };
         std::vector<CpuChunk> cpu_chunks;
         std::atomic<int> cpu_next{0};
@@ -1178,7 +1530,7 @@ struct ErgoCudaEngine::Impl {
         auto start_cpu_phase = [&](int phase) {
             const int rows = phase == 0 ? I_moe : H;
             const int cols = phase == 0 ? H : I_moe;
-            const int row_bytes = cols / 2 + cols / 32;
+            const int row_bytes = (q2 ? cols / 4 : cols / 2) + cols / 32;
             const int step = std::max(1, (512 * 1024) / std::max(1, row_bytes));
             cpu_chunks.clear();
             for (int k = 0; k < K; ++k) {
@@ -1201,9 +1553,18 @@ struct ErgoCudaEngine::Impl {
                         const uint8_t* sp = nd.ram_ptr;
                         float* hid = cpu_hid.data() + static_cast<size_t>(ch.k) * I_moe;
                         float* out = cpu_out.data() + static_cast<size_t>(ch.k) * H;
-                        const size_t po = static_cast<size_t>(ch.r0) * static_cast<size_t>(cols / 2);
+                        const size_t po = static_cast<size_t>(ch.r0) * static_cast<size_t>(q2 ? cols / 4 : cols / 2);
                         const size_t so = static_cast<size_t>(ch.r0) * static_cast<size_t>(cols / 32);
-                        if (phase == 0) {
+                        if (q2) {
+                            if (phase == 0) {
+                                ergo_cpu_q2_gemv(sp + lay.up_packed_off + po, sp + lay.up_scale_off + so, q2_tab, h_cur,
+                                                 hid + ch.r0, ch.r1 - ch.r0, cols);
+                                ergo_cpu_relu2(hid + ch.r0, ch.r1 - ch.r0);
+                            } else {
+                                ergo_cpu_q2_gemv(sp + lay.down_packed_off + po, sp + lay.down_scale_off + so, q2_tab, hid,
+                                                 out + ch.r0, ch.r1 - ch.r0, cols);
+                            }
+                        } else if (phase == 0) {
                             ergo_cpu_mxfp4_gemv(sp + lay.up_packed_off + po, sp + lay.up_scale_off + so, h_cur,
                                                 hid + ch.r0, ch.r1 - ch.r0, cols);
                             ergo_cpu_relu2(hid + ch.r0, ch.r1 - ch.r0);
@@ -1238,6 +1599,7 @@ struct ErgoCudaEngine::Impl {
                 if (!ck(cudaMemcpyAsync(ec.d_cur, h_cur, static_cast<size_t>(H) * sizeof(float), cudaMemcpyHostToDevice, es), "h2d remote input", err)) ok = false;
                 if (!ck(cudaMemsetAsync(ec.d_ffn_out, 0, static_cast<size_t>(H) * sizeof(float), es), "zero remote acc", err)) ok = false;
             }
+            std::vector<int> fused;
             for (int k = 0; k < K; ++k) {
                 if (on_cpu[k] || home[k] != di) continue;
                 Need& n = needs[k];
@@ -1255,6 +1617,10 @@ struct ErgoCudaEngine::Impl {
                     if (!ck(cudaMemcpyAsync(const_cast<uint8_t*>(n.dev_ptr), n.ram_ptr, static_cast<size_t>(lay.total_bytes),
                                             cudaMemcpyHostToDevice, es), "h2d expert", err)) { ok = false; continue; }
                     tel.expert_h2d_bytes += lay.total_bytes;
+                }
+                if (lay.is_mxfp4 && (opts.fuse_experts != 0 || q2)) {
+                    fused.push_back(k);  // launched together after the loop
+                    continue;
                 }
                 const uint8_t* exp_d = n.dev_ptr;
                 if (lay.is_mxfp4) {
@@ -1276,6 +1642,34 @@ struct ErgoCudaEngine::Impl {
                 cuda::k_expert_norm_accum_f32<<<1, 256, 0, es>>>(
                     ec.d_e_out, exp_norm_d, ec.d_ffn_out, H, cfg.rms_norm_eps, topw[k],
                     cfg.moe_expert_output_rms_norm ? 1 : 0);
+            }
+            // MXFP4 experts of this device in a few fused launches (routing order is kept in the accumulate).
+            for (size_t f0 = 0; ok && f0 < fused.size(); f0 += cuda::kMultiMax) {
+                const int cnt = static_cast<int>(std::min(fused.size() - f0, static_cast<size_t>(cuda::kMultiMax)));
+                cuda::MultiExpertArgs up{}, dn{};
+                for (int j = 0; j < cnt; ++j) {
+                    const int k = fused[f0 + static_cast<size_t>(j)];
+                    const uint8_t* exp_d = needs[k].dev_ptr;
+                    up.packed[j] = exp_d + lay.up_packed_off;
+                    up.scales[j] = exp_d + lay.up_scale_off;
+                    dn.packed[j] = exp_d + lay.down_packed_off;
+                    dn.scales[j] = exp_d + lay.down_scale_off;
+                    dn.norm[j]   = reinterpret_cast<const float*>(exp_d + lay.out_norm_off);
+                    dn.weight[j] = topw[k];
+                }
+                const int bu = (I_moe + 3) / 4, bd = (H + 3) / 4;
+                if (q2) {
+                    const float2* tab = ec.d_q2tab + static_cast<size_t>(il) * 256;
+                    cuda::k_q2_gemv_multi_f32<<<cnt * bu, 128, 0, es>>>(up, tab, ec.d_cur, 0, ec.d_m_hid, I_moe, H, bu);
+                    cuda::k_relu2_inplace_f32<<<(cnt * I_moe + 255) / 256, 256, 0, es>>>(ec.d_m_hid, cnt * I_moe);
+                    cuda::k_q2_gemv_multi_f32<<<cnt * bd, 128, 0, es>>>(dn, tab, ec.d_m_hid, I_moe, ec.d_m_out, H, I_moe, bd);
+                } else {
+                    cuda::k_mxfp4_gemv_multi_f32<<<cnt * bu, 128, 0, es>>>(up, ec.d_cur, 0, ec.d_m_hid, I_moe, H, bu);
+                    cuda::k_relu2_inplace_f32<<<(cnt * I_moe + 255) / 256, 256, 0, es>>>(ec.d_m_hid, cnt * I_moe);
+                    cuda::k_mxfp4_gemv_multi_f32<<<cnt * bd, 128, 0, es>>>(dn, ec.d_m_hid, I_moe, ec.d_m_out, H, I_moe, bd);
+                }
+                cuda::k_expert_norm_accum_multi_f32<<<1, 256, 0, es>>>(dn, ec.d_m_out, ec.d_ffn_out, H, cfg.rms_norm_eps,
+                                                                      cfg.moe_expert_output_rms_norm ? 1 : 0, cnt);
             }
             if (remote) {
                 if (ok && !ck(cudaMemcpyAsync(h_racc + static_cast<size_t>(di) * H, ec.d_ffn_out, static_cast<size_t>(H) * sizeof(float),
@@ -1350,7 +1744,17 @@ ErgoCudaEngine::ErgoCudaEngine() : impl_(std::make_unique<Impl>()) {}
 ErgoCudaEngine::~ErgoCudaEngine() = default;
 
 const ErgoVramPlan& ErgoCudaEngine::plan() const noexcept { return impl_->plan; }
-ErgoCudaTelemetry ErgoCudaEngine::telemetry() const noexcept { return impl_->tel; }
+ErgoCudaTelemetry ErgoCudaEngine::telemetry() const noexcept {
+    ErgoCudaTelemetry t = impl_->tel;
+    t.emu_experts = impl_->emu_count.load();
+    return t;
+}
+
+bool ErgoCudaEngine::save_expert_profile(std::string& err) {
+    if (impl_->trace_fp) std::fflush(impl_->trace_fp);
+    if (impl_->pred_fp) std::fflush(impl_->pred_fp);
+    return impl_->save_profile(err);
+}
 
 void ErgoCudaEngine::reset_kv() {
     auto& d = *impl_;
@@ -1403,6 +1807,25 @@ bool ErgoCudaEngine::init(ErgoWeightStore* store, const ErgoRuntimeOpts& opts, s
     if (!d.plan_and_alloc(err)) return false;
     if (!d.alloc_host(err)) return false;
     if (!d.load_weights(err)) return false;
+    if (!d.load_profile(err)) return false;
+    d.tel.profile_tokens = d.prof_tokens;
+    if (!d.setup_emulation(err)) return false;
+    if (!d.preload_experts(err)) return false;
+    if (!opts.route_trace.empty()) {
+        d.trace_fp = std::fopen(opts.route_trace.c_str(), "wb");
+        if (!d.trace_fp) { err = "Cannot write the routing trace: " + opts.route_trace; return false; }
+        const uint32_t hdr[3] = {static_cast<uint32_t>(d.cfg.num_hidden_layers), static_cast<uint32_t>(d.cfg.num_experts),
+                                 static_cast<uint32_t>(std::min(d.cfg.num_experts_per_tok, 64))};
+        std::fwrite("ERGOTRC1", 1, 8, d.trace_fp);
+        std::fwrite(hdr, sizeof(uint32_t), 3, d.trace_fp);
+    }
+    if (!opts.route_predict.empty()) {
+        d.pred_fp = std::fopen(opts.route_predict.c_str(), "wb");
+        if (!d.pred_fp) { err = "Cannot write the routing guesses: " + opts.route_predict; return false; }
+        const uint32_t hdr[3] = {static_cast<uint32_t>(d.cfg.num_hidden_layers), static_cast<uint32_t>(d.cfg.num_experts), 32u};
+        std::fwrite("ERGOPRD1", 1, 8, d.pred_fp);
+        std::fwrite(hdr, sizeof(uint32_t), 3, d.pred_fp);
+    }
     d.plan.vram_expert_cache_slots = d.tel.vram_expert_slots;
     d.plan.ram_expert_cache_slots  = d.ram_slots;
     d.tel.init_ms = ms_since(t0);
@@ -1427,6 +1850,8 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
     const bool is_fp8 = (d.opts.kv_dtype == KvDtype::FP8_E4M3);
     double io_wait_ms = 0.0;
     double cpu_wait_ms = 0.0;
+    double trunk_ms = 0.0, expert_ms = 0.0;
+    auto t_mark = std::chrono::steady_clock::now();
     if ((++d.tokens_seen % 64ULL) == 0) {
         for (auto& f : d.freq) f = static_cast<uint16_t>(f >> 1);  // age the expert use counts
     }
@@ -1578,6 +2003,9 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
             // This sync also guarantees that every earlier expert upload on this stream has finished,
             // so RAM slots evicted below are no longer being copied from.
             if (!ck(cudaStreamSynchronize(cs), "sync router", err)) return false;
+            trunk_ms += ms_since(t_mark);
+            t_mark = std::chrono::steady_clock::now();
+            if (d.pred_fp && d.cpu_experts) d.write_predictions(il);
 
             std::iota(idx.begin(), idx.end(), 0);
             for (int e = 0; e < E; ++e) rscores[e] = 1.0f / (1.0f + std::exp(-d.h_rlogits[e]));
@@ -1595,6 +2023,8 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
                 cudaStreamSynchronize(cs);
                 return false;
             }
+            expert_ms += ms_since(t_mark);
+            t_mark = std::chrono::steady_clock::now();
         }
 
         // 9. Folded post-FFN norm + residual gate
@@ -1636,6 +2066,8 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
     d.tel.last_step_ms = ms_since(t0);
     d.tel.last_io_wait_ms = io_wait_ms;
     d.tel.last_cpu_wait_ms = cpu_wait_ms;
+    d.tel.last_trunk_ms = trunk_ms;
+    d.tel.last_expert_ms = expert_ms;
     return true;
 }
 

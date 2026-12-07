@@ -17,6 +17,11 @@ bool ergo_cpu_mxfp4_is_vectorised() noexcept;
 void ergo_cpu_mxfp4_gemv(const uint8_t* packed, const uint8_t* scales, const float* x, float* y,
                          int rows, int cols) noexcept;
 
+// The same for a Q2 matrix (ergo_q2.hpp): bits [rows, cols/32] blocks of 8 bytes, meta [rows, cols/32] U8,
+// table [256 * 2] F32 (the layer's magnitude pairs).
+void ergo_cpu_q2_gemv(const uint8_t* bits, const uint8_t* meta, const float* table, const float* x, float* y,
+                      int rows, int cols) noexcept;
+
 // One routed expert: out[H] = weight * RMSNorm(down * relu(up * x)^2) * norm_scale   (norm optional).
 // `hid` is caller scratch of I floats.
 void ergo_cpu_expert_forward(const uint8_t* up_packed, const uint8_t* up_scale,

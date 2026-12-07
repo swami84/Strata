@@ -30,9 +30,11 @@
 #include "../inkling2/ink_json.h"
 #include "ergo_config.hpp"
 #include "ergo_mxfp4.hpp"
+#include "ergo_q2.hpp"
 
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -122,6 +124,7 @@ private:
 // region so that it can be read straight from the shard with direct I/O.
 struct ErgoExpertLayout {
     bool     is_mxfp4        = true;
+    int      bits            = 4;   // 2 = Q2 experts (ergo_q2.hpp): the "packed" parts hold bits, the "scale" parts meta bytes
     uint64_t up_packed_off   = 0;
     uint64_t up_scale_off    = 0;
     uint64_t down_packed_off = 0;
@@ -261,10 +264,30 @@ public:
             if (use_direct_io_) {
                 // Fails on file systems without direct I/O (tmpfs); reads then go through the page cache.
                 shards_[i].fd_direct = ::open(shards_[i].path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+                for (const std::string& md : mirror_dirs_) {
+                    const std::string mp = (fs::path(md) / shard_rel_paths[i]).string();
+                    int mfd = -1;
+                    std::error_code ec1, ec2;
+                    if (shards_[i].fd_direct >= 0 && fs::exists(mp, ec1)) {
+                        if (fs::file_size(mp, ec1) != fs::file_size(shards_[i].path, ec2) || ec1 || ec2) {
+                            err = "Mirror copy differs in size from the model's shard: " + mp;
+                            return false;
+                        }
+                        mfd = ::open(mp.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+                    }
+                    shards_[i].mirror_fd.push_back(mfd);
+                }
             }
 #endif
 #endif
         }
+
+        n_src_ = 1 + static_cast<int>(mirror_dirs_.size());
+        const int n_cnt = std::max(n_src_, static_cast<int>(q2_dirs_.size()));
+        inflight_  = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(n_cnt));
+        src_reads_ = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(n_cnt));
+        for (int j = 0; j < n_cnt; ++j) { inflight_[j].store(0); src_reads_[j].store(0); }
+        if (!q2_dirs_.empty() && !open_q2(err)) return false;
 
         // Validate essential top-level tensors exist.
         for (const char* req : {"tok_embeddings.weight", "norm.weight", "output.weight"}) {
@@ -286,8 +309,13 @@ public:
 #if !defined(_WIN32)
             if (s.fd >= 0) { ::close(s.fd); s.fd = -1; }
             if (s.fd_direct >= 0) { ::close(s.fd_direct); s.fd_direct = -1; }
+            for (int& mfd : s.mirror_fd) { if (mfd >= 0) ::close(mfd); mfd = -1; }
 #endif
         }
+#if !defined(_WIN32)
+        for (auto& q : q2_layers_) for (int fd : q.fd) if (fd >= 0) ::close(fd);
+#endif
+        q2_layers_.clear();
         layouts_.clear();
         shards_.clear();
         tensor_map_.clear();
@@ -464,6 +492,18 @@ public:
     // Call before open(). Direct I/O keeps expert reads out of the page cache (the engine has its own
     // RAM tier, so caching them twice wastes RAM).
     void set_direct_io(bool on) noexcept { use_direct_io_ = on; }
+    // Call before open(). A mirror is a copy of the model directory on another drive. Direct expert reads go
+    // to the copy with the fewest reads in flight, so that several drives are read at the same time.
+    void add_mirror(const std::string& dir) { mirror_dirs_.push_back(dir); }
+    // Call before open(). A directory of Q2 expert files (ergo_q2.hpp, written by strata-ergo-q2): the routed
+    // experts are then read from it and not from the model's shards. Further directories are copies on other
+    // drives, read in parallel like mirrors.
+    void add_q2_dir(const std::string& dir) { q2_dirs_.push_back(dir); }
+    bool q2_active() const noexcept { return !q2_layers_.empty(); }
+    // The layer's [256 * 2] table of magnitude pairs.
+    const float* q2_table(int il) const noexcept { return q2_layers_[static_cast<size_t>(il)].table.data(); }
+    int read_sources() const noexcept { return q2_active() ? static_cast<int>(q2_dirs_.size()) : n_src_; }
+    uint64_t source_reads(int src) const noexcept { return src_reads_ ? src_reads_[src].load() : 0; }
     bool direct_io_active() const noexcept {
         for (const auto& s : shards_) if (s.fd_direct >= 0) return true;
         return false;
@@ -503,6 +543,24 @@ public:
         const uint64_t H = static_cast<uint64_t>(cfg_.hidden_size);
         const uint64_t I = static_cast<uint64_t>(cfg_.moe_intermediate_size);
         lay.is_mxfp4 = cfg_.is_mxfp4;
+        if (q2_active()) {
+            // The slot is the file's record: five 4096-aligned parts, read with direct I/O at any piece size.
+            const Q2Layer& q = q2_layers_[static_cast<size_t>(il)];
+            lay.is_mxfp4 = true;
+            lay.bits = 2;
+            for (int p = 0; p < 5; ++p) {
+                lay.bytes[p] = q.hdr.part_bytes[p];
+                lay.region_off[p] = q.hdr.part_off[p];
+                lay.lead[p] = 0;
+            }
+            lay.up_packed_off   = lay.region_off[0];
+            lay.up_scale_off    = lay.region_off[1];
+            lay.down_packed_off = lay.region_off[2];
+            lay.down_scale_off  = lay.region_off[3];
+            lay.out_norm_off    = lay.region_off[4];
+            lay.total_bytes     = q.hdr.record_bytes;
+            return &lay;
+        }
         const char* names[5] = {"up_proj", "up_proj_scale", "down_proj", "down_proj_scale", "expert_output_norm.scale"};
         if (cfg_.is_mxfp4) {
             lay.bytes[0] = I * (H / 2);
@@ -548,6 +606,7 @@ public:
     bool read_expert_part(int il, int e, int part, uint8_t* slot, std::string& err) {
         const ErgoExpertLayout& lay = layouts_[static_cast<size_t>(il)];
         if (lay.bytes[part] == 0) return true;
+        if (lay.bits == 2) return q2_read(il, e, lay.region_off[part], lay.bytes[part], slot + lay.region_off[part], err);
         const std::string pfx = "layers." + std::to_string(il) + ".feed_forward.";
         static const char* names[5] = {"up_proj", "up_proj_scale", "down_proj", "down_proj_scale", "expert_output_norm.scale"};
 
@@ -581,14 +640,34 @@ public:
             const uint64_t want  = lay.lead[part] + lay.bytes[part];
             const uint64_t a_len = align_up_u64(want, 4096ULL);
             uint8_t* a_dst = slot + lay.region_off[part];
+            // Source 0 is the model directory, 1.. are the mirrors: take the one with the fewest reads in flight.
+            int src = 0;
+            int fd = s.fd_direct;
+            if (!s.mirror_fd.empty()) {
+                const int start = static_cast<int>(rr_.fetch_add(1, std::memory_order_relaxed) % static_cast<uint32_t>(n_src_));
+                int best = INT32_MAX;
+                for (int j = 0; j < n_src_; ++j) {
+                    const int cand = (start + j) % n_src_;
+                    const int cfd = cand == 0 ? s.fd_direct : s.mirror_fd[static_cast<size_t>(cand - 1)];
+                    if (cfd < 0) continue;
+                    const int load = inflight_[cand].load(std::memory_order_relaxed);
+                    if (load < best) { best = load; src = cand; fd = cfd; }
+                }
+            }
+            inflight_[src].fetch_add(1, std::memory_order_relaxed);
             uint64_t got = 0;
             while (got < want) {
-                const ssize_t r = ::pread(s.fd_direct, a_dst + got, static_cast<size_t>(a_len - got), static_cast<off_t>(a_off + got));
+                const ssize_t r = ::pread(fd, a_dst + got, static_cast<size_t>(a_len - got), static_cast<off_t>(a_off + got));
                 if (r <= 0) break;
                 got += static_cast<uint64_t>(r);
                 if ((got % 4096ULL) != 0) break;  // end of file inside the last page
             }
-            if (got >= want) { direct_reads_.fetch_add(1, std::memory_order_relaxed); return true; }
+            inflight_[src].fetch_sub(1, std::memory_order_relaxed);
+            if (got >= want) {
+                direct_reads_.fetch_add(1, std::memory_order_relaxed);
+                src_reads_[src].fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
             // fall through to a buffered read
         }
 #endif
@@ -596,16 +675,193 @@ public:
         return read_tensor_slice(*loc, rel, dst, static_cast<size_t>(lay.bytes[part]), err);
     }
 
+    // A part is read in pieces of piece_bytes(), each its own direct read. Small pieces let the reads of one
+    // layer be spread over several drives, and let a faster drive take more of them.
+    void set_piece_bytes(uint64_t b) noexcept { piece_bytes_ = std::max<uint64_t>(4096ULL, align_up_u64(b, 4096ULL)); }
+    int expert_part_pieces(int il, int part) const noexcept {
+        const ErgoExpertLayout& lay = layouts_[static_cast<size_t>(il)];
+        if (lay.bytes[part] == 0) return 0;
+        if (!lay.is_mxfp4) return 1;
+        return static_cast<int>((lay.lead[part] + lay.bytes[part] + piece_bytes_ - 1) / piece_bytes_);
+    }
+
+    // Read piece `piece` of part `part` of routed expert (il, e) into its place in the slot. All pieces of a
+    // part together are equal to read_expert_part. Thread-safe.
+    bool read_expert_piece(int il, int e, int part, int piece, uint8_t* slot, std::string& err) {
+        const ErgoExpertLayout& lay = layouts_[static_cast<size_t>(il)];
+        if (lay.bytes[part] == 0) return true;
+        if (!lay.is_mxfp4) return piece == 0 ? read_expert_part(il, e, part, slot, err) : true;
+        if (lay.bits == 2) {
+            const uint64_t q0 = static_cast<uint64_t>(piece) * piece_bytes_;
+            if (q0 >= lay.bytes[part]) return true;
+            return q2_read(il, e, lay.region_off[part] + q0, std::min(piece_bytes_, lay.bytes[part] - q0),
+                           slot + lay.region_off[part] + q0, err);
+        }
+        const std::string pfx = "layers." + std::to_string(il) + ".feed_forward.";
+        static const char* names[5] = {"up_proj", "up_proj_scale", "down_proj", "down_proj_scale", "expert_output_norm.scale"};
+        const auto* loc = find_tensor(pfx + names[part], err);
+        if (!loc) return false;
+        const uint64_t rel = static_cast<uint64_t>(e) * lay.bytes[part];
+        if (rel + lay.bytes[part] > (loc->tensor->end - loc->tensor->begin)) {
+            err = "Expert slice out of bounds: " + pfx + names[part];
+            return false;
+        }
+        // The part occupies [lead, lead + bytes) of its slot region; the region starts on a page of the file.
+        const uint64_t want_all = lay.lead[part] + lay.bytes[part];
+        const uint64_t p0 = static_cast<uint64_t>(piece) * piece_bytes_;
+        if (p0 >= want_all) return true;
+        const uint64_t p1 = std::min(p0 + piece_bytes_, want_all);  // end of the bytes this piece must deliver
+        uint8_t* region = slot + lay.region_off[part];
+#if !defined(_WIN32)
+        Shard& s = shards_[loc->shard_idx];
+        const uint64_t abs_off = s.st.data_start + loc->tensor->begin + rel;
+        if (s.fd_direct >= 0 && (abs_off % 4096ULL) == lay.lead[part] && (lay.lead[part] != 0 || (abs_off % 4096ULL) == 0)) {
+            const uint64_t a_off = abs_off - lay.lead[part] + p0;
+            const uint64_t want  = p1 - p0;
+            const uint64_t a_len = align_up_u64(want, 4096ULL);
+            int src = 0;
+            int fd = s.fd_direct;
+            if (!s.mirror_fd.empty()) {
+                const int start = static_cast<int>(rr_.fetch_add(1, std::memory_order_relaxed) % static_cast<uint32_t>(n_src_));
+                int best = INT32_MAX;
+                for (int j = 0; j < n_src_; ++j) {
+                    const int cand = (start + j) % n_src_;
+                    const int cfd = cand == 0 ? s.fd_direct : s.mirror_fd[static_cast<size_t>(cand - 1)];
+                    if (cfd < 0) continue;
+                    const int load = inflight_[cand].load(std::memory_order_relaxed);
+                    if (load < best) { best = load; src = cand; fd = cfd; }
+                }
+            }
+            inflight_[src].fetch_add(1, std::memory_order_relaxed);
+            uint64_t got = 0;
+            while (got < want) {
+                const ssize_t r = ::pread(fd, region + p0 + got, static_cast<size_t>(a_len - got), static_cast<off_t>(a_off + got));
+                if (r <= 0) break;
+                got += static_cast<uint64_t>(r);
+                if ((got % 4096ULL) != 0) break;  // end of file inside the last page
+            }
+            inflight_[src].fetch_sub(1, std::memory_order_relaxed);
+            if (got >= want) {
+                direct_reads_.fetch_add(1, std::memory_order_relaxed);
+                src_reads_[src].fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            // fall through to a buffered read of this piece
+        }
+#endif
+        buffered_reads_.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t d0 = std::max<uint64_t>(p0, lay.lead[part]);
+        return read_tensor_slice(*loc, rel + (d0 - lay.lead[part]), region + d0, static_cast<size_t>(p1 - d0), err);
+    }
+
     uint64_t expert_direct_reads() const noexcept { return direct_reads_.load(); }
     uint64_t expert_buffered_reads() const noexcept { return buffered_reads_.load(); }
 
 private:
+    struct Q2Layer {
+        ErgoQ2Header hdr{};
+        std::vector<int> fd;        // one per Q2 directory
+        std::vector<float> table;   // [256 * 2]
+    };
+
+    // Open the Q2 expert files of every MoE layer in every Q2 directory and check them against the model.
+    bool open_q2(std::string& err) {
+#if defined(_WIN32)
+        err = "Q2 experts are not supported on this platform";
+        return false;
+#else
+        const int L = cfg_.num_hidden_layers;
+        const uint64_t H = static_cast<uint64_t>(cfg_.hidden_size);
+        const uint64_t I = static_cast<uint64_t>(cfg_.moe_intermediate_size);
+        std::vector<Q2Layer> layers(static_cast<size_t>(L));
+        void* raw = nullptr;
+        if (::posix_memalign(&raw, 4096, kQ2DataStart * 2) != 0) { err = "Out of memory"; return false; }
+        std::unique_ptr<void, void (*)(void*)> hold(raw, std::free);
+        uint8_t* head = static_cast<uint8_t*>(raw);
+        uint8_t* head2 = head + kQ2DataStart;
+        for (int il = cfg_.num_dense_blocks; il < L; ++il) {
+            Q2Layer& q = layers[static_cast<size_t>(il)];
+            for (size_t d = 0; d < q2_dirs_.size(); ++d) {
+                const std::string path = q2_layer_file(q2_dirs_[d], il);
+                int fd = -1;
+#if defined(O_DIRECT)
+                if (use_direct_io_) fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+#endif
+                if (fd < 0) fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) { err = "Cannot open Q2 expert file: " + path; return false; }
+                q.fd.push_back(fd);
+                uint8_t* dst = d == 0 ? head : head2;
+                if (!pread_exact(fd, dst, static_cast<size_t>(kQ2DataStart), 0)) { err = "Cannot read Q2 expert file: " + path; return false; }
+                if (d == 0) {
+                    std::memcpy(&q.hdr, head, sizeof(q.hdr));
+                    bool ok = std::memcmp(q.hdr.magic, kQ2Magic, 8) == 0 && q.hdr.version == 1 &&
+                              q.hdr.layer == static_cast<uint32_t>(il) && q.hdr.num_experts == static_cast<uint32_t>(cfg_.num_experts) &&
+                              q.hdr.hidden == H && q.hdr.intermediate == I && (q.hdr.record_bytes % 4096ULL) == 0;
+                    uint64_t off = 0;
+                    for (int p = 0; ok && p < 5; ++p) {
+                        ok = q.hdr.part_off[p] == off && q.hdr.part_bytes[p] == q2_part_bytes(p, H, I);
+                        off += align_up_u64(q.hdr.part_bytes[p], 4096ULL);
+                    }
+                    ok = ok && q.hdr.record_bytes == off;
+                    if (!ok) { err = "Q2 expert file does not match the model: " + path; return false; }
+                    q.table.resize(512);
+                    std::memcpy(q.table.data(), head + 4096, 512 * sizeof(float));
+                } else if (std::memcmp(head, head2, static_cast<size_t>(kQ2DataStart)) != 0) {
+                    err = "Q2 copy differs from the first Q2 directory: " + path;
+                    return false;
+                }
+                struct stat sb{};
+                if (::fstat(fd, &sb) != 0 || static_cast<uint64_t>(sb.st_size) != kQ2DataStart + q.hdr.record_bytes * q.hdr.num_experts) {
+                    err = "Q2 expert file has the wrong size: " + path;
+                    return false;
+                }
+            }
+        }
+        q2_layers_ = std::move(layers);
+        return true;
+#endif
+    }
+
+    // Read `len` bytes at `rel` of expert e's record into dst (all multiples of 4096; dst 4096-aligned), from
+    // the Q2 directory with the fewest reads in flight.
+    bool q2_read(int il, int e, uint64_t rel, uint64_t len, uint8_t* dst, std::string& err) {
+#if defined(_WIN32)
+        err = "Q2 experts are not supported on this platform";
+        return false;
+#else
+        const Q2Layer& q = q2_layers_[static_cast<size_t>(il)];
+        const int n = static_cast<int>(q.fd.size());
+        int src = 0;
+        if (n > 1) {
+            const int start = static_cast<int>(rr_.fetch_add(1, std::memory_order_relaxed) % static_cast<uint32_t>(n));
+            int best = INT32_MAX;
+            for (int j = 0; j < n; ++j) {
+                const int cand = (start + j) % n;
+                const int load = inflight_[cand].load(std::memory_order_relaxed);
+                if (load < best) { best = load; src = cand; }
+            }
+        }
+        const uint64_t off = kQ2DataStart + static_cast<uint64_t>(e) * q.hdr.record_bytes + rel;
+        inflight_[src].fetch_add(1, std::memory_order_relaxed);
+        const bool ok = pread_exact(q.fd[static_cast<size_t>(src)], dst, static_cast<size_t>(len), off);
+        inflight_[src].fetch_sub(1, std::memory_order_relaxed);
+        if (!ok) {
+            err = "Q2 expert read failed: layer " + std::to_string(il) + " expert " + std::to_string(e);
+            return false;
+        }
+        direct_reads_.fetch_add(1, std::memory_order_relaxed);
+        src_reads_[src].fetch_add(1, std::memory_order_relaxed);
+        return true;
+#endif
+    }
+
     struct Shard {
         std::string path;
         strata::image::StFile st;
         std::FILE* fp = nullptr;
         int fd = -1;
         int fd_direct = -1;
+        std::vector<int> mirror_fd;  // direct-I/O handles of the same shard in each mirror (-1 = not there)
     };
     struct TensorLoc {
         size_t shard_idx = 0;
@@ -847,8 +1103,16 @@ private:
     uint64_t ram_misses_ = 0;
     bool use_direct_io_  = true;
     std::atomic<uint64_t> direct_reads_{0};
+    std::vector<std::string> mirror_dirs_;
+    int n_src_ = 1;
+    std::unique_ptr<std::atomic<int>[]> inflight_;        // [n_src_] direct reads in flight per source
+    std::unique_ptr<std::atomic<uint64_t>[]> src_reads_;  // [n_src_] finished direct reads per source
+    std::atomic<uint32_t> rr_{0};
+    uint64_t piece_bytes_ = 1ULL << 20;
     std::atomic<uint64_t> buffered_reads_{0};
     std::vector<ErgoExpertLayout> layouts_;
+    std::vector<std::string> q2_dirs_;
+    std::vector<Q2Layer> q2_layers_;  // [num_hidden_layers] when Q2 experts are in use, else empty
 };
 
 }  // namespace strata::ergo
